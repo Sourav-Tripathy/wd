@@ -53,7 +53,11 @@ jobs:
       run: |
         mkdir -p dist/
         cp target/release/wd dist/wd
-        cp target/debian/*.deb dist/
+        # GitHub changes ~ to . in asset names. Hash the public filenames.
+        for package in target/debian/*.deb; do
+          name=$(basename "$package" | tr '~' '.')
+          cp "$package" "dist/$name"
+        done
         cd dist
         sha256sum wd *.deb > SHA256SUMS
         sha256sum --check SHA256SUMS

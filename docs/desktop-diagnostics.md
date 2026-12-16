@@ -41,7 +41,7 @@ The viewer and the daemon can use different backends in the same login. Desktop 
 
 Use a normal terminal in your graphical desktop as the same user who reads PDFs. Do not run the daemon or doctor with sudo.
 
-1. If testing a fresh installation, save any custom configuration you want to keep. Remove the old package with `sudo apt purge wd` if it is installed, then install the candidate with `sudo apt install ./wd_0.3.0~rc.1-1_amd64.deb`. Purging the package does not clear per-user configuration, launchers or an already-running process. Do not delete personal launchers as a troubleshooting step.
+1. If testing a fresh installation, save any custom configuration you want to keep. Remove the old package with `sudo apt purge wd` if it is installed, then install the [GitHub candidate](https://github.com/Sourav-Tripathy/wd/releases/tag/v0.3.0-rc.1) with `sudo apt install ./wd_0.3.0.rc.1-1_amd64.deb`. Purging the package does not clear per-user configuration, launchers or an already-running process. Do not delete personal launchers as a troubleshooting step.
 2. Log out and back in. Open a selectable text PDF in Papers from the file manager. Keep it open. Run `wd --version` and `wd doctor`. Check the CLI and daemon versions match. If the daemon is absent, run `wd --daemon` in a separate terminal and note that manual launch was needed.
 3. Run `wd doctor --watch 20 | tee wd-papers.txt`. During the interval, highlight one common word such as **dictionary** in Papers, release the mouse and wait. Do not press the hotkey in this interval. Note if a definition appeared and on which display.
 4. Run `wd doctor --watch 20 | tee wd-browser.txt`. Highlight a common word on a normal browser page and press Ctrl+Alt+W once. Tell us the browser name. If it fails, try `wd --lookup-selection` separately and note whether a window opens, whether it prefills, and whether typing **dictionary** and confirming works.
@@ -150,3 +150,17 @@ The local candidate was assembled with `dpkg-deb` from the optimized build. Its 
 On this 24.04 host, APT's simulated install proposed upgrading wd alone. Debian version comparisons placed the candidate between 0.2.1-1 and 0.3.0-1. The package checksums passed and the extracted executable matched the optimized binary byte for byte. It loaded with the system libraries and printed the expected version without the build library path. To verify a downloaded copy, keep the checksum file beside it and run `sha256sum -c wd_0.3.0~rc.1-1_amd64.deb.sha256`.
 
 No package was installed or purged during these tests. Real GNOME keyboard routing in Chrome and Edge, automatic selection in Ubuntu 26.04 Papers, prompt prefill across native applications, and visible popup placement across physical monitors still need a desktop test. Record the OS, session, package and daemon versions, the two timed reports and what appeared on screen when that test is done.
+
+## Published candidate verification, 2026-12-16
+
+[CI for d2c0fbb](https://github.com/Sourav-Tripathy/wd/actions/runs/49804429739) passed on Ubuntu 22.04 and 24.04, including the headless desktop checks. The annotated tag `v0.3.0-rc.1` triggered the [release workflow](https://github.com/Sourav-Tripathy/wd/actions/runs/49805397759). It tested the optimized build on Ubuntu 22.04 and published a prerelease with a binary, Debian package and checksum file.
+
+We downloaded the published assets. Both SHA-256 hashes matched. The extracted package reports `wd 0.3.0-rc.1`, passed all seven headless scenarios on Ubuntu 24.04 and was accepted in an APT upgrade simulation. The installed version stayed at 0.2.1. A real Ubuntu 26.04 test is still outstanding.
+
+GitHub changed the tilde in the package filename to a dot. The internal Debian version remains `0.3.0~rc.1-1`. For this prerelease only, download SHA256SUMS alongside the .deb and run the following command from that directory. It selects the package entry and adjusts the filename before checking the digest.
+
+```sh
+sed -n 's/~rc/.rc/p' SHA256SUMS | sha256sum -c -
+```
+
+The workflow now normalizes the filename before generating checksums for future releases.
