@@ -95,6 +95,8 @@ fn key_name_to_keysym(key: &str) -> Result<u32, String> {
     }
 }
 
+use crate::health::{self, State};
+
 /// Global hotkey registrar and listener.
 pub struct HotkeyListener {
     sender: tokio::sync::mpsc::UnboundedSender<HotkeyEvent>,
@@ -119,6 +121,10 @@ impl HotkeyListener {
         use x11rb::connection::Connection;
         use x11rb::protocol::xproto::{self, ConnectionExt};
 
+        if self.lookup_hotkey.trim().is_empty() {
+            health::update(|h| h.hotkey.state = State::Disabled);
+            return Ok(());
+        }
         let (conn, screen_num) = x11rb::connect(None)?;
         let screen = &conn.setup().roots[screen_num];
         let root = screen.root;
@@ -126,7 +132,8 @@ impl HotkeyListener {
         let lookup = match parse_hotkey_string(&self.lookup_hotkey) {
             Ok(hk) => hk,
             Err(e) => {
-                log::warn!("Invalid lookup hotkey '{}': {}", self.lookup_hotkey, e);
+                health::update(|h| h.hotkey.state = State::Invalid);
+                log::warn!("Invalid shortcut: {e}");
                 return Ok(());
             }
         };
@@ -189,17 +196,27 @@ impl HotkeyListener {
         ];
 
         for extra in &extra_modifiers {
-            conn.grab_key(
-                false,
-                root,
-                (lookup.modifiers | extra).into(),
-                lookup_keycode,
-                xproto::GrabMode::ASYNC,
-                xproto::GrabMode::ASYNC,
-            )?;
+            if let Err(e) = conn
+                .grab_key(
+                    false,
+                    root,
+                    (lookup.modifiers | extra).into(),
+                    lookup_keycode,
+                    xproto::GrabMode::ASYNC,
+                    xproto::GrabMode::ASYNC,
+                )?
+                .check()
+            {
+                if matches!(&e, x11rb::errors::ReplyError::X11Error(err) if err.error_kind == x11rb::protocol::ErrorKind::Access)
+                {
+                    health::update(|h| h.hotkey.state = State::Conflict);
+                }
+                return Err(e.into());
+            }
         }
 
         conn.flush()?;
+        health::update(|h| h.hotkey.state = State::Ready);
 
         log::info!("Hotkeys registered: lookup={}", self.lookup_hotkey);
 
@@ -212,9 +229,10 @@ impl HotkeyListener {
                 let state = u16::from(kp.state);
 
                 // Mask out NumLock and CapsLock
-                let clean_state = state & !(num_lock_mask | caps_lock_mask);
+                let clean_state = clean_modifiers(state, num_lock_mask);
 
                 if detail == lookup_keycode && clean_state == lookup.modifiers {
+                    health::update(|h| h.presses += 1);
                     log::debug!("Lookup hotkey pressed");
                     if let Ok(pointer) = conn.query_pointer(root)?.reply() {
                         let _ = self.sender.send(HotkeyEvent::Lookup(
@@ -243,4 +261,25 @@ fn find_keycode(
         }
     }
     None
+}
+
+// The high bits contain mouse buttons. A selection can still be held when
+// the user presses the shortcut. Keep the eight keyboard modifiers only.
+fn clean_modifiers(state: u16, num_lock: u16) -> u16 {
+    (state & 0xff) & !(num_lock | 0x02)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcut_accepts_locks_and_mouse_buttons_but_rejects_shift() {
+        let key = parse_hotkey_string("Ctrl+Alt+W").unwrap();
+        assert_eq!(key.keysym, 0x77);
+        for extra in [0, 2, 16, 18, 256, 512, 1024] {
+            assert_eq!(clean_modifiers(12 | extra, 16), key.modifiers);
+        }
+        assert_ne!(clean_modifiers(13, 16), key.modifiers);
+    }
 }

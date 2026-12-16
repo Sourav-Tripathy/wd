@@ -17,10 +17,15 @@ jobs:
     - name: Checkout code
       uses: actions/checkout@v4
 
+    - name: Check tag against package version
+      run: |
+        version=$(awk -F '"' '/^version = "/ { print $2; exit }' Cargo.toml)
+        test "$GITHUB_REF_NAME" = "v$version"
+
     - name: Install system dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y libgtk-4-dev libdbus-1-dev
+        sudo apt-get install -y libgtk-4-dev libdbus-1-dev wordnet-base xvfb xauth x11-utils dbus-daemon libxtst6 python3-gi gir1.2-gtk-4.0 weston
 
     - name: Set up Rust toolchain
       uses: dtolnay/rust-toolchain@stable
@@ -34,7 +39,12 @@ jobs:
       run: cargo install cargo-deb
 
     - name: Build release binary
-      run: cargo build --release
+      run: cargo build --release --locked
+
+    - name: Test release binary on private displays
+      env:
+        WD_TEST_WAYLAND: "1"
+      run: tests/headless.sh target/release/wd
 
     - name: Build Debian package
       run: cargo deb --no-build
@@ -42,10 +52,11 @@ jobs:
     - name: Prepare assets
       run: |
         mkdir -p dist/
-        # Copy release binary
         cp target/release/wd dist/wd
-        # Copy debian package (use wildcard to catch version/arch differences)
         cp target/debian/*.deb dist/
+        cd dist
+        sha256sum wd *.deb > SHA256SUMS
+        sha256sum --check SHA256SUMS
 
     - name: Create GitHub Release
       uses: softprops/action-gh-release@v2
@@ -53,7 +64,15 @@ jobs:
         files: |
           dist/wd
           dist/*.deb
+          dist/SHA256SUMS
+        fail_on_unmatched_files: true
+        body: |
+          Install the amd64 Debian package with `sudo apt install ./wd_*.deb` from a folder containing only this release's package. Log out and back in, then check `wd --version` and `wd doctor`.
+
+          For PDF testing, open a text PDF in Papers and run `wd doctor --watch 20 | tee wd-papers.txt`. Highlight one word during the interval. For a separate browser test, run `wd doctor --watch 20 | tee wd-browser.txt`, highlight a word and press Ctrl+Alt+W once. Review both reports before sharing.
+
+          [Desktop diagnostics and test guide](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/desktop-diagnostics.md)
         draft: false
-        prerelease: false
+        prerelease: ${{ contains(github.ref_name, '-') }}
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -12,7 +12,11 @@ env:
 jobs:
   build:
     name: Build & Test
-    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
 
     steps:
     - name: Checkout code
@@ -21,7 +25,7 @@ jobs:
     - name: Install system dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y libgtk-4-dev libdbus-1-dev
+        sudo apt-get install -y libgtk-4-dev libdbus-1-dev wordnet-base xvfb xauth x11-utils dbus-daemon libxtst6 python3-gi gir1.2-gtk-4.0 weston
 
     - name: Set up Rust toolchain
       uses: dtolnay/rust-toolchain@stable
@@ -31,7 +35,7 @@ jobs:
     - name: Rust Cache
       uses: Swatinem/rust-cache@v2
       with:
-        prefix-key: "v1-ubuntu-22.04"
+        prefix-key: "v2-${{ matrix.os }}"
 
     - name: Check code formatting
       run: cargo fmt --check
@@ -40,7 +44,12 @@ jobs:
       run: cargo clippy --all-targets --all-features -- -D warnings
 
     - name: Build
-      run: cargo build --verbose
+      run: cargo build --locked
 
     - name: Run tests
-      run: cargo test --verbose
+      run: cargo test --locked
+
+    - name: Test private X11 and Wayland displays
+      env:
+        WD_TEST_WAYLAND: "1"
+      run: tests/headless.sh target/debug/wd

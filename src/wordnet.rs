@@ -136,6 +136,11 @@ impl WordNetIndex {
             index.parse_index_file(&index_contents, *pos_char)?;
         }
 
+        if index.entries.is_empty() {
+            return Err(LookupError::ParseError(
+                "No usable WordNet index/data pairs".into(),
+            ));
+        }
         // Also load exception files for morphological lookup
         index.load_exception_files(dict_dir);
 

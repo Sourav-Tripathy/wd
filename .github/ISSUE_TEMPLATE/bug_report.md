@@ -20,7 +20,7 @@ Steps to reproduce the behavior:
 A clear and concise description of what you expected to happen.
 
 **Screenshots/Logs**
-If applicable, add screenshots or output from `RUST_LOG=debug wd --daemon` to help explain your problem.
+Run `wd doctor --watch 20` while a PDF is open. Select one word during the 20 seconds. Run the command again for a separate shortcut test in another app. Review both reports before sharing them here. Include the app names and whether a popup appeared. Avoid raw debug logs and private PDF content.
 
 **Desktop Environment & Session Details (please complete the following information):**
 - OS: [e.g. Ubuntu 24.04]

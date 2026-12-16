@@ -13,7 +13,7 @@ As a beginner to Rust, I built this tool side-by-side with AI assistants. Becaus
 - **CLI mode** — Type `wd <word>` and get a clean, formatted definition instantly
 - **Daemon mode** — Runs silently in the background:
   - Auto-detects text selection in PDF viewers (Papers/Evince/Okular) and shows a popup
-  - Global hotkey (`Ctrl+Alt+W`) to look up the current text selection from any app
+  - X11 shortcut (`Ctrl+Alt+W`) for the current selection, plus an optional desktop shortcut for native Wayland apps
 - **Offline-first** — Uses a local WordNet database via instant memory mappings (`mmap`) with automatic Wiktionary fallback
 - **Lightweight** — Under 4 MB RAM at idle, zero CPU between lookups
 
@@ -31,7 +31,7 @@ As a beginner to Rust, I built this tool side-by-side with AI assistants. Becaus
 
 ```bash
 # Install build dependencies
-sudo apt install libgtk-4-dev libdbus-1-dev
+sudo apt install libgtk-4-dev libdbus-1-dev wordnet-base
 
 # Build
 cargo build --release
@@ -61,7 +61,7 @@ wd works best with WordNet installed locally:
 sudo apt install wordnet-base
 ```
 
-If `wordnet-base` is not installed, the post-install script downloads the data automatically.
+The Debian package depends on `wordnet-base`. A source build without a usable WordNet index falls back to Wiktionary.
 
 ## Usage
 
@@ -98,6 +98,22 @@ wd --daemon &
 # When installed via package or autostart desktop entry,
 # the daemon starts automatically every time you log in to your desktop.
 ```
+
+## Diagnose desktop integration
+
+After an upgrade, log out and back in so the new daemon owns the session. Open a text PDF and run:
+
+```bash
+wd doctor --watch 20
+```
+
+Highlight one word in the PDF during the 20 seconds. Run the command again for a separate shortcut test in another app. The two snapshots report listener state, viewer visibility, selection delivery, lookups and popup mapping. They omit selected text, file names and window titles. Review the report before sharing. Use `wd doctor` for a single snapshot and `wd --word doctor` to look up the word itself.
+
+See the [desktop data flow, experiments and Ubuntu 26.04 test guide](docs/desktop-diagnostics.md).
+
+## Native Wayland shortcut
+
+If a browser doesn't deliver Ctrl+Alt+W to X11, assign a desktop custom shortcut such as Ctrl+Alt+D to `/usr/bin/wd --lookup-selection` in GNOME Settings → Keyboard → Custom Shortcuts. This opens a small GTK window in the running daemon. Confirm the suggested text with Enter or paste/type a word. Escape cancels. The window only attempts to read the primary selection after gaining focus. Nothing is looked up until you confirm. To use Ctrl+Alt+W for this instead, set `lookup_hotkey = ""` and restart the daemon before assigning it in Settings.
 
 ## Hotkeys
 
@@ -139,14 +155,11 @@ theme = "dark"
 3. If not found, silently query Wiktionary REST API
 4. Source label (`[WordNet]` or `[Wiktionary]`) shown in output
 
-## Current Limitations & Known Issues
+## Desktop behavior
 
-`wd` currently relies on X11 APIs (via `x11rb`) for global hotkeys, window identification, and popup placement. Because of this, using it under **Wayland** introduces several characteristics:
-
-1. **Wayland Global Hotkeys**: On strict Wayland compositors (like GNOME), global hotkeys (`Ctrl+Alt+W`) will only fire if an X11/XWayland window is currently in focus. Less restrictive compositors (like KDE Plasma) usually allow global X11 shortcuts out-of-the-box.
-2. **Wayland PDF Viewer Compatibility**: To auto-trigger lookups on highlighted text under Wayland, PDF viewers (like Papers, Evince, or Okular) must run under XWayland. The daemon automatically handles this on startup by creating user-local launcher overrides under `~/.local/share/applications/` to force these PDF viewers to use the X11 backend (`GDK_BACKEND=x11` for Papers/Evince, `QT_QPA_PLATFORM=xcb` for Okular).
-3. **Cursor Snapping**: The definition popup snaps centered directly above the cursor/selection, clamping within screen boundaries. If the selection is at the very top of the screen, the popup automatically shifts below the cursor. **For cursor snapping to work cleanly, the daemon must run with `GDK_BACKEND=x11`.**
-4. **Linux Only**: Coupled to D-Bus, X11, and Linux filesystem structures.
+- PDF automation and the built-in shortcut use X11. On Wayland, the daemon requests XWayland through per-user launchers for standard Papers, Evince and Okular installations when PDF auto-trigger is enabled. Reopen the viewer from the desktop after first launch. Existing processes or alternative launchers may use a different backend.
+- X11 popup placement uses the cursor monitor when RandR is available. Native Wayland windows are placed by the compositor.
+- GNOME can deliver a desktop-managed shortcut even when an X11 grab misses a browser keypress. Selection availability still depends on the source application and compositor.
 
 ## Contributing
 

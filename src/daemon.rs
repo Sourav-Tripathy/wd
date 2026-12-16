@@ -2,26 +2,39 @@
 
 use crate::config::Config;
 use crate::hotkey::{HotkeyEvent, HotkeyListener};
-use crate::lookup;
 use crate::popup;
 use crate::selection::{self, SelectionEvent, SelectionWatcher};
 use crate::wordnet::WordNetIndex;
+use crate::{health, lookup};
 
 use gtk4::glib;
 use gtk4::prelude::*;
 use std::sync::Arc;
 
-/// Run the wd daemon.
-///
-/// Startup sequence (per architecture spec §7.1):
-/// 1. Read config.toml. Create with defaults if absent.
-/// 2. Load WordNet index into memory.
-/// 3. Connect to X11. Register XFixesSelectSelectionInput for PRIMARY buffer.
-/// 4. Register XGrabKey for all configured hotkeys.
-/// 5. Initialise GTK4 application context.
-/// 6. Enter event loop. Process is parked by the kernel. CPU usage: 0.0%.
+/// Register the single GTK instance before starting the two supervised X11
+/// connections. The GTK main loop owns windows and serves live diagnostics.
 pub fn run(config: &Config) {
-    setup_wayland_pdf_compatibility();
+    let app = gtk4::Application::builder()
+        .application_id(health::APP)
+        .build();
+    app.connect_startup(|app| {
+        if let Err(e) = health::export(app) {
+            log::warn!("Cannot publish daemon diagnostics: {e}");
+        }
+    });
+    // Register before grabbing keys or writing launchers. A second invocation
+    // must not compete with the primary daemon for its own shortcut.
+    if let Err(e) = app.register(gtk4::gio::Cancellable::NONE) {
+        log::error!("Could not register GTK application: {e}");
+        return;
+    }
+    if app.is_remote() {
+        eprintln!("wd daemon already running. Use wd doctor to inspect it.");
+        return;
+    }
+    if config.pdf_auto_trigger {
+        setup_wayland_pdf_compatibility();
+    }
 
     let _rt = tokio::runtime::Runtime::new().unwrap();
     let _guard = _rt.enter();
@@ -33,6 +46,7 @@ pub fn run(config: &Config) {
     let wordnet_dir = Config::wordnet_dir();
     let wordnet = match WordNetIndex::load(&wordnet_dir) {
         Ok(idx) => {
+            health::update(|h| h.wordnet = true);
             log::info!("WordNet index loaded successfully");
             Arc::new(idx)
         }
@@ -51,9 +65,7 @@ pub fn run(config: &Config) {
     let sel_tx = selection_tx.clone();
     std::thread::spawn(move || {
         let watcher = SelectionWatcher::new(sel_tx, sel_config);
-        if let Err(e) = watcher.run() {
-            log::error!("Selection watcher error: {}", e);
-        }
+        health::supervise("Selection watcher", |h| &mut h.selection, || watcher.run());
     });
 
     // Start hotkey listener in its own thread
@@ -61,20 +73,32 @@ pub fn run(config: &Config) {
     let hk_tx = hotkey_tx.clone();
     std::thread::spawn(move || {
         let listener = HotkeyListener::new(hk_tx, lookup_hotkey);
-        if let Err(e) = listener.run() {
-            log::error!("Hotkey listener error: {}", e);
-        }
+        health::supervise("Hotkey listener", |h| &mut h.hotkey, || listener.run());
     });
 
     // Initialise GTK4 application
-    let app = gtk4::Application::builder()
-        .application_id("com.wd.daemon")
-        .build();
     app.connect_activate(move |app| {
         log::info!("GTK4 application activated, entering event loop");
         // GTK4 requires holding the application alive for daemons that don't immediately open a window.
         // std::mem::forget ensures the hold is never dropped until process exit.
         std::mem::forget(app.hold());
+    });
+
+    let prompt_app = app.downgrade();
+    let prompt_wordnet = wordnet.clone();
+    let prompt_config = config_arc.clone();
+    crate::prompt::install(&app, move |word| {
+        if let Some(app) = prompt_app.upgrade() {
+            let (x, y) = selection::pointer_position().unwrap_or((0, 0));
+            handle_lookup(
+                &app,
+                word,
+                prompt_wordnet.clone(),
+                prompt_config.clone(),
+                x,
+                y,
+            );
+        }
     });
 
     // Process events from selection watcher
@@ -102,9 +126,13 @@ pub fn run(config: &Config) {
         while let Some(event) = hotkey_rx.recv().await {
             match event {
                 HotkeyEvent::Lookup(x, y) => {
-                    // Read current PRIMARY selection
-                    match selection::read_primary_selection() {
-                        Ok(text) if !text.is_empty() => {
+                    // Never block GTK (including the doctor endpoint) while
+                    // waiting for an external application to convert PRIMARY.
+                    let selected =
+                        tokio::task::spawn_blocking(|| selection::read_primary_selection().ok())
+                            .await;
+                    match selected {
+                        Ok(Some(text)) if !text.is_empty() => {
                             handle_lookup(
                                 &app_clone,
                                 text,
@@ -114,8 +142,10 @@ pub fn run(config: &Config) {
                                 y,
                             );
                         }
-                        Ok(_) => log::debug!("Empty selection, ignoring lookup hotkey"),
-                        Err(e) => log::warn!("Failed to read PRIMARY selection: {}", e),
+                        _ => {
+                            health::update(|h| h.read_failures += 1);
+                            log::debug!("Hotkey selection empty or unreadable");
+                        }
                     }
                 }
             }
@@ -150,7 +180,7 @@ fn handle_lookup(
 ) {
     let app = app.clone();
     glib::MainContext::default().spawn_local(async move {
-        log::info!("Looking up: {:?}", word);
+        health::update(|h| h.lookups += 1);
 
         let config_lookup = config.clone();
         let result =
@@ -162,7 +192,7 @@ fn handle_lookup(
                 popup::show(&app, definitions, &config, x, y);
             }
             Ok(Err(e)) => {
-                log::debug!("Lookup failed: {}", e);
+                health::update(|h| h.failed += 1);
                 // Optionally show a not-found notification
                 if let Err(notify_err) = notify_rust::Notification::new()
                     .summary("wd")
@@ -173,17 +203,16 @@ fn handle_lookup(
                     log::debug!("Failed to show notification: {}", notify_err);
                 }
             }
-            Err(e) => log::error!("Task panicked: {}", e),
+            Err(_) => {
+                health::update(|h| h.failed += 1);
+                log::error!("Lookup task failed");
+            }
         }
     });
 }
 
 /// Helper to patch an Exec line in a .desktop file to prefix it with an environment variable.
 fn patch_exec_command(content: &str, target_cmd: &str, env_prefix: &str) -> Option<String> {
-    if content.contains(env_prefix) {
-        return None;
-    }
-
     let mut modified = false;
     let mut lines = Vec::new();
 
@@ -247,63 +276,38 @@ fn apply_desktop_override(
     }
 }
 
-/// Create local .desktop overrides to force PDF viewers (Papers/Evince/Okular) to run
-/// under XWayland on Wayland sessions, so their text selections are visible to
-/// the X11 PRIMARY selection watcher.
+// (desktop file, requested backend). Doctor inspects exactly these launchers.
+pub const VIEWERS: &[(&str, &str)] = &[
+    ("org.gnome.Papers.desktop", "GDK_BACKEND=x11"),
+    ("papers.desktop", "GDK_BACKEND=x11"),
+    ("org.gnome.Evince.desktop", "GDK_BACKEND=x11"),
+    ("org.kde.okular.desktop", "QT_QPA_PLATFORM=xcb"),
+];
+
 fn setup_wayland_pdf_compatibility() {
     if std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland") {
-        let home = match dirs::home_dir() {
-            Some(h) => h,
-            None => {
-                log::debug!("Could not determine home directory. Skipping Wayland overrides.");
-                return;
-            }
+        let Some(local_apps_dir) = dirs::data_dir().map(|p| p.join("applications")) else {
+            return;
         };
-
-        let local_apps_dir = home.join(".local/share/applications");
-        if !local_apps_dir.exists() {
-            if let Err(e) = std::fs::create_dir_all(&local_apps_dir) {
-                log::warn!("Failed to create local applications directory: {}. Skipping Wayland overrides.", e);
-                return;
-            }
+        if let Err(e) = std::fs::create_dir_all(&local_apps_dir) {
+            log::warn!("Cannot create local applications directory: {e}");
+            return;
         }
-
-        // 1. GNOME Papers (default in Ubuntu 24.10+ / 26.04+) — force X11 backend
-        let system_papers = [
-            std::path::PathBuf::from("/usr/share/applications/org.gnome.Papers.desktop"),
-            std::path::PathBuf::from("/usr/share/applications/papers.desktop"),
-        ];
-        for sys_path in &system_papers {
-            let filename = sys_path.file_name().unwrap();
-            let local_path = local_apps_dir.join(filename);
-            apply_desktop_override(sys_path, &local_path, "papers", "GDK_BACKEND=x11", "Papers");
+        for &(filename, backend) in VIEWERS {
+            let name = filename
+                .trim_end_matches(".desktop")
+                .rsplit('.')
+                .next()
+                .unwrap_or_default();
+            apply_desktop_override(
+                &std::path::Path::new("/usr/share/applications").join(filename),
+                &local_apps_dir.join(filename),
+                &name.to_lowercase(),
+                backend,
+                name,
+            );
         }
-
-        // 2. GNOME Evince (Ubuntu 22.04 / 24.04) — force X11 backend
-        let system_evince =
-            std::path::PathBuf::from("/usr/share/applications/org.gnome.Evince.desktop");
-        let local_evince = local_apps_dir.join("org.gnome.Evince.desktop");
-        apply_desktop_override(
-            &system_evince,
-            &local_evince,
-            "evince",
-            "GDK_BACKEND=x11",
-            "Evince",
-        );
-
-        // 3. KDE Okular — force xcb platform
-        let system_okular =
-            std::path::PathBuf::from("/usr/share/applications/org.kde.okular.desktop");
-        let local_okular = local_apps_dir.join("org.kde.okular.desktop");
-        apply_desktop_override(
-            &system_okular,
-            &local_okular,
-            "okular",
-            "QT_QPA_PLATFORM=xcb",
-            "Okular",
-        );
-
-        // Update desktop database so the overrides are picked up immediately
+        // Refresh desktop associations in the same XDG data directory.
         if let Ok(status) = std::process::Command::new("update-desktop-database")
             .arg(&local_apps_dir)
             .status()
@@ -344,6 +348,15 @@ mod tests {
         let input =
             "[Desktop Entry]\nName=Papers\nExec=env GDK_BACKEND=x11 papers %U\nType=Application\n";
         assert!(patch_exec_command(input, "papers", "GDK_BACKEND=x11").is_none());
+    }
+
+    #[test]
+    fn patches_both_papers_entries_without_touching_other_commands() {
+        let input="[Desktop Entry]\nTryExec=papers\nExec=papers %U\n[Desktop Action new-window]\nExec=env GDK_BACKEND=x11 papers\n";
+        let output = patch_exec_command(input, "papers", "GDK_BACKEND=x11").unwrap();
+        assert_eq!(output.matches("Exec=env GDK_BACKEND=x11 papers").count(), 2);
+        assert!(output.contains("TryExec=papers"));
+        assert!(patch_exec_command(&output, "papers", "GDK_BACKEND=x11").is_none());
     }
 
     #[test]

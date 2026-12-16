@@ -1,6 +1,8 @@
 //! X11 PRIMARY selection watcher via x11rb.
 //! Emits word events when selection changes in a PDF viewer.
 
+use crate::health::{self, State};
+
 /// Known PDF viewer window class names.
 pub const PDF_VIEWER_CLASSES: &[&str] = &[
     "evince",
@@ -59,6 +61,7 @@ impl SelectionWatcher {
     /// events on the PRIMARY selection, and monitors for changes.
     pub fn run(&self) -> Result<(), Box<dyn std::error::Error>> {
         if !self.pdf_auto_trigger {
+            health::update(|h| h.selection.state = State::Disabled);
             log::info!("PDF auto-trigger disabled, selection watcher not started");
             return Ok(());
         }
@@ -97,7 +100,8 @@ impl SelectionWatcher {
             xproto::WindowClass::INPUT_ONLY,
             0,
             &xproto::CreateWindowAux::new(),
-        )?;
+        )?
+        .check()?;
 
         // Register for selection change notifications
         conn.xfixes_select_selection_input(
@@ -106,9 +110,11 @@ impl SelectionWatcher {
             xfixes::SelectionEventMask::SET_SELECTION_OWNER
                 | xfixes::SelectionEventMask::SELECTION_WINDOW_DESTROY
                 | xfixes::SelectionEventMask::SELECTION_CLIENT_CLOSE,
-        )?;
+        )?
+        .check()?;
 
         conn.flush()?;
+        health::update(|h| h.selection.state = State::Ready);
 
         log::info!("Selection watcher started, monitoring PRIMARY selection");
 
@@ -133,7 +139,10 @@ impl SelectionWatcher {
                     .reply()?
                     .owner;
 
-                log::debug!("Selection owner window: {}", selection_owner);
+                if selection_owner == 0 {
+                    continue;
+                }
+                health::update(|h| h.events += 1);
 
                 // Wayland proxy clipboard windows might not have WM_CLASS or PID.
                 // Thus, we also check the active window!
@@ -160,6 +169,7 @@ impl SelectionWatcher {
                     continue;
                 }
 
+                health::update(|h| h.pdf += 1);
                 // Request the selection content
                 conn.convert_selection(
                     event_window,
@@ -172,29 +182,40 @@ impl SelectionWatcher {
             }
 
             // Handle SelectionNotify (response to convert_selection)
-            if event_type == xproto::SELECTION_NOTIFY_EVENT {
-                // Read the property
+            if let x11rb::protocol::Event::SelectionNotify(notify) = event {
+                if notify.requestor != event_window
+                    || notify.selection != u32::from(primary_atom)
+                    || notify.target != utf8_string
+                {
+                    continue;
+                }
+                if notify.property != wd_sel {
+                    health::update(|h| h.conversion_errors += 1);
+                    continue;
+                }
+                // Read only the property for this successful conversion.
                 let prop = conn
                     .get_property(true, event_window, wd_sel, utf8_string, 0, 1024 * 1024)?
                     .reply()?;
 
-                if let Ok(text) = String::from_utf8(prop.value) {
-                    let text = text.trim().to_string();
-                    if !text.is_empty() && text.split_whitespace().take(4).count() <= 3 {
-                        // Only trigger for single words or short phrases
-                        log::debug!("PDF selection detected: {:?}", text);
-                        let pointer = conn.query_pointer(root)?.reply()?;
-                        let _ = self.sender.send(SelectionEvent {
-                            text,
-                            x: pointer.root_x as i32,
-                            y: pointer.root_y as i32,
-                        });
-                    } else if !text.is_empty() {
-                        log::debug!(
-                            "Selection too long, ignoring: {:?}",
-                            &text[..text.len().min(50)]
-                        );
-                    }
+                let Ok(text) = String::from_utf8(prop.value) else {
+                    health::update(|h| h.empty += 1);
+                    continue;
+                };
+                let text = text.trim();
+                if text.is_empty() {
+                    health::update(|h| h.empty += 1);
+                } else if text.split_whitespace().nth(3).is_some() {
+                    // No slicing by byte index: a multibyte character can cross byte 50.
+                    health::update(|h| h.too_long += 1);
+                } else {
+                    let pointer = conn.query_pointer(root)?.reply()?;
+                    health::update(|h| h.accepted += 1);
+                    let _ = self.sender.send(SelectionEvent {
+                        text: text.to_owned(),
+                        x: pointer.root_x as i32,
+                        y: pointer.root_y as i32,
+                    });
                 }
             }
         }
@@ -401,6 +422,17 @@ impl SelectionWatcher {
     }
 }
 
+pub fn pointer_position() -> Option<(i32, i32)> {
+    use x11rb::{connection::Connection, protocol::xproto::ConnectionExt};
+    let (conn, num) = x11rb::connect(None).ok()?;
+    let reply = conn
+        .query_pointer(conn.setup().roots[num].root)
+        .ok()?
+        .reply()
+        .ok()?;
+    Some((reply.root_x.into(), reply.root_y.into()))
+}
+
 /// Read the current X11 PRIMARY selection text.
 pub fn read_primary_selection() -> Result<String, Box<dyn std::error::Error>> {
     use x11rb::connection::Connection;
@@ -443,9 +475,13 @@ pub fn read_primary_selection() -> Result<String, Box<dyn std::error::Error>> {
     let mut wait_time = 0;
     loop {
         if let Some(event) = conn.poll_for_event()? {
-            let event_type = event.response_type() & 0x7f;
-            if event_type == xproto::SELECTION_NOTIFY_EVENT {
-                break;
+            if let x11rb::protocol::Event::SelectionNotify(reply) = event {
+                if reply.requestor == window && reply.target == utf8_string {
+                    if reply.property != wd_sel {
+                        return Err("PRIMARY conversion refused".into());
+                    }
+                    break;
+                }
             }
         } else {
             std::thread::sleep(std::time::Duration::from_millis(10));
